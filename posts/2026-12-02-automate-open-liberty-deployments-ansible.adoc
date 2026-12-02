@@ -1,0 +1,655 @@
+---
+layout: post
+title: "Automate Open Liberty deployments with Ansible: from bare server to running application"
+# Do NOT change the categories section
+categories: blog
+author_picture: https://avatars3.githubusercontent.com/RanabirChakraborty
+author_github: https://github.com/RanabirChakraborty
+seo-title: "Automate Open Liberty deployments with Ansible: from bare server to running application - OpenLiberty.io"
+seo-description: The middleware_automation.open_liberty Ansible collection takes you from a bare Linux server to a fully configured Open Liberty instance running your Jakarta EE or MicroProfile application, all with a single playbook. This article walks through installing the collection, writing your first playbook, deploying an application, upgrading versions, and validating that everything is healthy.
+blog_description: The middleware_automation.open_liberty Ansible collection takes you from a bare Linux server to a fully configured Open Liberty instance running your Jakarta EE or MicroProfile application, all with a single playbook. This article walks through installing the collection, writing your first playbook, deploying an application, upgrading versions, and validating that everything is healthy.
+open-graph-image: https://openliberty.io/img/twitter_card.jpg
+open-graph-image-alt: Open Liberty Logo
+---
+= Automate Open Liberty deployments with Ansible: from bare server to running application
+Ranabir Chakraborty <https://github.com/RanabirChakraborty>
+:imagesdir: /
+:url-prefix:
+:url-about: /
+//Blank line here is necessary before starting the body of the post.
+
+Deploying enterprise Java applications shouldn't require hours of manual server configuration and remote (SSH) sessions. Whether you're setting up a single development instance or provisioning a fleet of production servers, the process should be repeatable, predictable, and fast. The link:https://galaxy.ansible.com/ui/repo/published/middleware_automation/open_liberty/[`middleware_automation.open_liberty`] Ansible link:https://github.com/ansible-middleware/open-liberty[collection] makes this possible — taking you from a bare Linux server to a fully configured Open Liberty instance running your Jakarta EE or MicroProfile application, all with a single Ansible playbook.
+
+In this article, we'll walk through the entire journey step by step: installing Ansible and the collection, writing your first playbook, deploying a WAR application, upgrading to a newer Open Liberty version, and validating that everything is healthy once deployed. By the end, you'll have a production-ready automation pipeline that codifies Open Liberty expertise as infrastructure as code.
+
+NOTE: Every playbook in this article has a runnable counterpart in the companion demo repository, link:https://github.com/ansible-middleware/open-liberty-demo[ansible-middleware/open-liberty-demo]. Clone it and run the playbooks from the repository root, because they use files in the repo such as `group_vars/all.yml`. The snippets below link to the matching files in the repository so you can see a complete, tested example in context.
+
+== Why an Ansible collection for Open Liberty?
+
+If you've ever set up Open Liberty by hand, you know the drill: download the archive, extract it, create a system user, write a `server.xml` file, configure a systemd service, apply the appropriate file permissions, open firewall ports, deploy applications, and then do it all again on the next server. Each step is straightforward on its own, but the cumulative effort adds up — and manual steps inevitably lead to configuration drift between environments.
+
+The `middleware_automation.open_liberty` collection, maintained as part of the link:https://github.com/ansible-middleware[Ansible Middleware] project, encapsulates all of that deployment expertise into reusable, well-tested Ansible roles. Rather than writing dozens of tasks yourself, you declare the desired state of your Open Liberty server — the version, the edition, the features, the applications — and the collection handles the rest.
+
+The collection follows Open Liberty best practices: recommended file permissions, systemd integration, secure defaults, idempotent operations, and support for all four Open Liberty editions. It codifies expert knowledge as infrastructure as code.
+
+== Install Ansible and the Open Liberty collection
+
+First, install Ansible on your controller machine. On a Fedora or RHEL system:
+
+[source,sh]
+----
+$ sudo dnf install ansible-core
+----
+
+Verify that you're running Ansible 2.16 or above:
+
+[source,sh]
+----
+$ ansible --version
+ansible [core 2.16.0]
+  config file = /etc/ansible/ansible.cfg
+  ...
+  python version = 3.12.3
+----
+
+Now install the Open Liberty collection from Ansible Galaxy:
+
+[source,sh]
+----
+$ ansible-galaxy collection install middleware_automation.open_liberty
+----
+
+This command pulls in the collection along with its dependencies (`community.general` and `ansible.posix`). Verify the installation:
+
+[source,sh]
+----
+$ ansible-galaxy collection list | grep open_liberty
+middleware_automation.open_liberty 1.0.1
+----
+
+With the collection installed, you have access to eight roles that cover the complete Open Liberty lifecycle — from installation through decommission. Let's demonstrate how they can be used.
+
+== Define your inventory
+
+Ansible manages machines through an inventory file. This walkthrough uses the companion demo repository, so start by cloning it:
+
+[source,sh]
+----
+$ git clone https://github.com/ansible-middleware/open-liberty-demo.git
+$ cd open-liberty-demo
+----
+
+The repository's inventory file lists the hosts in the `liberty_servers` group. Replace the example host with your own server. The demo's playbooks connect to it as `root` over SSH:
+
+[source,ini]
+----
+[liberty_servers]
+liberty1.example.com
+----
+
+For a multi-environment setup, hosts can be organized into groups representing the different stages of the software development lifecycle:
+
+[source,ini]
+----
+[dev]
+dev-liberty01.example.com
+
+[staging]
+staging-liberty01.example.com
+staging-liberty02.example.com
+
+[production]
+prod-liberty01.example.com
+prod-liberty02.example.com
+prod-liberty03.example.com
+
+[liberty_servers:children]
+dev
+staging
+production
+----
+
+Verify that Ansible can reach your targets:
+
+[source,sh]
+----
+$ ansible -m ping -i inventory all -u root
+liberty1.example.com | SUCCESS => {
+    "changed": false,
+    "ping": "pong"
+}
+----
+
+== Your first playbook: install and start Open Liberty
+
+Let's look at the playbook that takes a bare Linux server and turns it into a running Open Liberty instance. This is an abridged version of link:https://github.com/ansible-middleware/open-liberty-demo/blob/main/playbook.yml[playbook.yml] from the demo repository:
+
+[source,yaml]
+----
+---
+- name: "Open Liberty installation, configuration and application deployment"
+  hosts: liberty_servers
+  remote_user: root
+  become: true
+  vars:
+    # openliberty_server_name / openliberty_http_port: see group_vars/all.yml
+    openliberty_version: "24.0.0.9"
+    openliberty_edition: webProfile
+    openliberty_install_java: true
+    openliberty_java_version: "21"
+    openliberty_extra_features:
+      - mpHealth-4.0
+    openliberty_jvm_options:
+      - "-Xms256m"
+      - "-Xmx512m"
+    openliberty_configure_logging: true
+    openliberty_log_level: "AUDIT"
+    openliberty_service_env_vars:
+      - key: APP_ENV
+        value: demo
+    openliberty_applications:
+      - name: hello-liberty
+        src: "{{ playbook_dir }}/app/hello-liberty.war"
+        context_root: /hello
+        state: present
+    openliberty_validate_health_endpoint: true
+    openliberty_health_url_path: "/health"
+  roles:
+    - role: middleware_automation.open_liberty.install
+    - role: middleware_automation.open_liberty.server_config
+    - role: middleware_automation.open_liberty.systemd
+    - role: middleware_automation.open_liberty.app_deploy
+    - role: middleware_automation.open_liberty.validation
+----
+
+That's it. This single playbook handles everything: installing Java, downloading Open Liberty from Maven Central, creating a `liberty` system user and group, rendering a `server.xml` file with the right features for the Web Profile edition, deploying a systemd service unit, starting the server, deploying a sample application, and validating that it's healthy. The demo adds the `mpHealth-4.0` feature and sets `openliberty_validate_health_endpoint: true`, so validation also queries the `/health` endpoint, not only the service and port. The server name and HTTP port come from `group_vars/all.yml`, which every playbook in the demo shares. You'll run the demo repo's link:https://github.com/ansible-middleware/open-liberty-demo/blob/main/playbook.yml[playbook.yml] next.
+
+Run the playbook from the repository root:
+
+[source,sh]
+----
+$ ansible-playbook -i inventory playbook.yml
+----
+
+You'll see Ansible execute each task in sequence (output trimmed to the key tasks):
+
+----
+PLAY [Open Liberty installation, configuration and application deployment] ****
+TASK [install : Ensure unzip package is present] ******************************
+changed: [liberty1.example.com]
+TASK [install : Optionally install Java] **************************************
+changed: [liberty1.example.com]
+TASK [install : Create Open Liberty group] ************************************
+changed: [liberty1.example.com]
+TASK [install : Create Open Liberty user] *************************************
+changed: [liberty1.example.com]
+TASK [install : Download Open Liberty archive] ********************************
+changed: [liberty1.example.com]
+TASK [install : Extract Open Liberty archive] *********************************
+changed: [liberty1.example.com]
+TASK [server_config : Create Open Liberty server instance] ********************
+changed: [liberty1.example.com]
+TASK [server_config : Deploy server.xml] **************************************
+changed: [liberty1.example.com]
+TASK [systemd : Ensure systemd service unit file is deployed] *****************
+changed: [liberty1.example.com]
+TASK [systemd : Ensure Open Liberty service is started and enabled=True] ******
+changed: [liberty1.example.com]
+TASK [app_deploy : Ensure application deployment directories exist] ***********
+changed: [liberty1.example.com]
+TASK [app_deploy : Wait for applications to respond on their context roots] ***
+ok: [liberty1.example.com]
+TASK [validation : Assert service is active] **********************************
+ok: [liberty1.example.com]
+TASK [validation : Wait for HTTP port 9080 to be listening] *******************
+ok: [liberty1.example.com]
+TASK [validation : Query Open Liberty health endpoint /health] ****************
+ok: [liberty1.example.com]
+PLAY RECAP *******************************************************************
+liberty1.example.com : ok=12   changed=10   unreachable=0    failed=0
+----
+
+== Verify that it worked
+
+Once the playbook has executed successfully, check the systemd service status:
+
+----
+$ systemctl status openliberty-demoServer
+● openliberty-demoServer.service - Open Liberty Application Server (demoServer)
+     Loaded: loaded (/etc/systemd/system/openliberty-demoServer.service; enabled)
+     Active: active (running)
+   Main PID: 12345 (java)
+----
+
+The systemd service configured the server to start automatically at boot and listen on port 9080, and the sample application is deployed at the `/hello` context root. Verify with the following `curl` command:
+
+----
+$ curl http://liberty1.example.com:9080/hello/
+Hello from Open Liberty, deployed by Ansible!
+Server info : IBM WebSphere Liberty/24.0.0.9
+Node        : liberty1.example.com
+Environment : demo
+Java        : Red Hat, Inc. 21.0.x
+----
+
+Every task in the playbook is idempotent. Run the playbook again and Ansible reports zero changes — the server is already in the desired state:
+
+----
+PLAY RECAP *******************************************************************
+liberty1.example.com : ok=12   changed=0   unreachable=0    failed=0
+----
+
+This idempotency is what makes Ansible automation safe to run repeatedly — against development, staging, and production environments, on a schedule or on demand.
+
+== Under the hood: what each role does
+
+Before we go further, let's understand what the collection provides. The playbook uses five roles from a set of eight composable roles, each handling a specific concern. Four of them install, configure, run, and validate the server:
+
+The link:https://github.com/ansible-middleware/open-liberty/tree/main/roles/install[install role] downloads Open Liberty from Maven Central (or a custom mirror), creates a dedicated `liberty` system user and group, optionally installs OpenJDK, and extracts the archive to `/opt/openliberty/wlp`. It supports all four Open Liberty editions — `kernel`, `webProfile`, `jakartaee`, and `microProfile` — and maps friendly edition names to the correct Maven Central artifact automatically.
+
+The link:https://github.com/ansible-middleware/open-liberty/tree/main/roles/server_config[server_config role] renders the Open Liberty configuration files — `server.xml`, `jvm.options`, and `bootstrap.properties` — from Jinja2 templates. You control the features, data sources, logging, and HTTP endpoints through Ansible variables, and the role generates the correct XML. No manual editing of XML required.
+
+The link:https://github.com/ansible-middleware/open-liberty/tree/main/roles/systemd[systemd role] creates a proper systemd service unit that runs the Open Liberty server in the foreground, pre-checks that the server script and `JAVA_HOME` exist before starting, gracefully stops the server on shutdown, restarts on failure, and logs to the systemd journal.
+
+The link:https://github.com/ansible-middleware/open-liberty/tree/main/roles/validation[validation role] performs three checks in sequence: it asserts the systemd service is active, waits for the HTTP port to accept connections, and optionally queries the `/health` link:https://openliberty.io/docs/latest/reference/feature/mpHealth-2.0.html[MicroProfile Health] endpoint for an HTTP 200 response.
+
+Beyond these four roles, the collection also includes:
+
+* link:https://github.com/ansible-middleware/open-liberty/tree/main/roles/app_deploy[app_deploy] — deploys WAR, EAR, or JAR applications (such as the sample application in the playbook above) through `dropins/` or explicit `configDropins/overrides` entries
+* link:https://github.com/ansible-middleware/open-liberty/tree/main/roles/version_update[version_update] — performs in-place upgrades with backup, rollback, and downgrade protection
+* link:https://github.com/ansible-middleware/open-liberty/tree/main/roles/port_config[port_config] — reconfigures HTTP/HTTPS listener ports and manages firewall rules
+* link:https://github.com/ansible-middleware/open-liberty/tree/main/roles/uninstall[uninstall] — cleanly removes an Open Liberty installation
+
+Each role is independently usable. They can be composed like building blocks to match your specific workflow.
+
+== Choosing your edition
+
+Open Liberty is available in four editions, and switching between them is a single variable change. Let's say you need the MicroProfile edition for a cloud-native microservice. Update your Ansible vars as shown below:
+
+[source,yaml]
+----
+vars:
+  openliberty_edition: microProfile
+  openliberty_server_name: microServer
+  openliberty_validate_health_endpoint: true
+  openliberty_health_url_path: "/health"
+----
+
+The MicroProfile edition bundles the `mpHealth` feature, so the validation role can now query the `/health` endpoint and assert a 200 response — a real health check, not just "is the port open."
+
+For the full Jakarta EE Platform, set `openliberty_edition: jakartaee`. The collection maps these friendly names to the correct Maven Central artifacts internally (`webProfile10`, `jakartaee10`, `microProfile6`), so you don't have to remember the naming convention.
+
+== Configuring the server for a real application
+
+A basic install is useful, but real applications need data sources, custom features, JVM tuning, and logging. The `server_config` role handles all of these items through Ansible variables — you declare what you need, and the role generates the correct `server.xml` file.
+
+=== Adding features and data sources
+
+Suppose you're deploying a Jakarta EE application that needs JDBC and JNDI support, connects to a PostgreSQL database, and requires custom JVM heap settings. Here's how these requirements can be defined:
+
+[source,yaml]
+----
+vars:
+  openliberty_edition: webProfile
+  openliberty_extra_features:
+    - jdbc-4.3
+    - jndi-1.0
+  openliberty_datasources:
+    - id: appDB
+      jdbcDriverRef: PostgreSQL
+      url: "jdbc:postgresql://db.internal:5432/myapp"
+      user: appuser
+      password: "{{ vault_db_password }}"
+  openliberty_jvm_options:
+    - "-Xms512m"
+    - "-Xmx2048m"
+    - "-XX:+UseG1GC"
+  openliberty_bootstrap_properties:
+    com.ibm.ws.logging.trace.specification: "*=info"
+----
+
+The features from the chosen edition are automatically included, and the `openliberty_extra_features` variable can be used to append additional features. The data source definition renders a `<dataSource>` element in the `server.xml` file with the proper JDBC driver reference, connection URL, and credentials. The password is retrieved from Ansible Vault — no secrets in plain text.
+
+=== Customizing logging
+
+Open Liberty's logging facility is fully configurable through variables:
+
+[source,yaml]
+----
+vars:
+  openliberty_configure_logging: true
+  openliberty_log_level: "AUDIT"
+  openliberty_log_max_file_size: 50
+  openliberty_log_max_files: 10
+  openliberty_log_dir: "/var/log/openliberty"
+----
+
+This configuration renders a `<logging>` element in the `server.xml` file with the specified log level, file rotation policy, and log directory. The same configuration can be parameterized per environment using Ansible's `group_vars` — `INFO` in development, `AUDIT` in production.
+
+=== Injecting environment variables through systemd
+
+The systemd role also supports passing custom environment variables directly into the service unit file, exposing them to your application at runtime via `System.getenv()`:
+
+[source,yaml]
+----
+vars:
+  openliberty_service_env_vars:
+    - key: APP_ENV
+      value: production
+    - key: SERVICE_URL
+      value: "http://localhost:11434"
+----
+
+This capability is ideal for twelve-factor applications designed to read configuration parameters directly from runtime environment variables.
+
+== Deploying your application
+
+With the Open Liberty server configured, let's deploy an application. The `app_deploy` role supports two deployment strategies that mirror Open Liberty's native mechanisms.
+
+=== Strategy 1: Dropins (auto-discovery)
+
+The simplest approach — drop a WAR file into Open Liberty's `dropins/` directory and the server discovers it automatically:
+
+[source,yaml]
+----
+---
+- name: Deploy application to Open Liberty
+  hosts: liberty_servers
+  become: true
+  vars:
+    openliberty_deploy_to_dropins: true
+    openliberty_applications:
+      - name: myapp
+        src: /builds/myapp-1.0.war
+        state: present
+  collections:
+    - middleware_automation.open_liberty
+  roles:
+    - role: app_deploy
+----
+
+This is the equivalent of manually copying a WAR file, but with the added benefits of idempotency, ownership management, and optional checksum verification.
+
+=== Strategy 2: Explicit configuration (recommended for production)
+
+For production deployments, use explicit `<application>` entries that give you full control over context roots and application types. This is the default mode:
+
+[source,yaml]
+----
+vars:
+  openliberty_applications:
+    - name: myapp
+      src: /builds/myapp-1.0.war
+      context_root: /myapp
+      state: present
+    - name: admin
+      src: https://nexus.internal/releases/admin-2.0.ear
+      checksum: "sha256:abc123..."
+      state: present
+----
+
+The role writes `<application>` elements into the `configDropins/overrides/app_deploy.xml` file, leaving the base `server.xml` file untouched. Notice that the second application is downloaded from an internal Nexus mirror with SHA-256 checksum verification — useful for CI/CD pipelines where the artifact originates from a build server.
+
+=== What happens during deployment
+
+When you run the playbook, the role:
+
+. Copies (or downloads) the application archive to the server.
+. Creates a timestamped `.bak` backup of any existing archive it's replacing.
+. Sets proper file ownership (`liberty:liberty`) and permissions.
+. Writes the `configDropins` override file (in explicit mode) or places the archive in the `dropins/` directory (in dropins mode).
+. Probes the application's context root to confirm it's responding (configurable with `openliberty_deploy_validate`).
+
+To remove a deployed application, set the `state: absent` property:
+
+[source,yaml]
+----
+openliberty_applications:
+  - name: myapp
+    src: /builds/myapp-1.0.war
+    state: absent
+----
+
+The role removes the archive along with the application's `<application>` entry from the `configDropins` override, so the app is undeployed on the next restart. Any timestamped `.bak` backups are left in place, so you can still roll back manually if needed.
+
+== Upgrading Open Liberty versions
+
+One of the most powerful features of the collection is the `version_update` role, which performs safe, in-place upgrades with built-in guardrails. Let's say you want to upgrade from 24.0.0.9 to 24.0.0.12. Here's how this task can be accomplished:
+
+[source,yaml]
+----
+---
+- name: Upgrade Open Liberty fleet
+  hosts: liberty_servers
+  become: true
+  serial: 1
+  vars:
+    openliberty_new_version: "24.0.0.12"
+    openliberty_edition: webProfile
+    openliberty_update_backup: true
+    openliberty_validate_health_endpoint: false
+  collections:
+    - middleware_automation.open_liberty
+  roles:
+    - role: version_update
+    - role: validation
+----
+
+The `serial: 1` directive is critical for production — it upgrades one host at a time in a rolling fashion, so your fleet is never fully offline.
+
+The validation role runs right after `version_update` in the same play, as it does in the demo repo's link:https://github.com/ansible-middleware/open-liberty-demo/blob/main/upgrade.yml[upgrade.yml]. Be aware of one subtlety: when a host is already at or above the target version, `version_update` ends the play for that host with `meta: end_host`, so on such a no-op re-run the validation role is skipped for that host. Validation still runs whenever an actual upgrade occurs. If you need validation to run on every host on every run, use the role in its own play instead.
+
+=== The upgrade process in detail
+
+The role implements a careful sequence designed to minimize risk:
+
+. *Version check* — reads the `openliberty.properties` file to determine the currently installed version. If the target version would be a downgrade, the role *refuses to proceed* and fails with a clear error message. If the installed version is already at or above the target, it skips the upgrade entirely and ends the play for that host, so re-running the playbook is safe.
+. *Stop* — gracefully stops the Open Liberty systemd service.
+. *Preserve* — moves the `wlp/usr` directory aside. This directory contains all of your server configuration, shared resources, and deployed applications — it must survive the runtime replacement.
+. *Backup* — moves the entire `wlp/` tree to `wlp.backup.<timestamp>`. This is your safety net.
+. *Download and extract* — retrieves the new Open Liberty archive from Maven Central (or your custom mirror) and extracts it.
+. *Restore* — moves the preserved `usr/` directory tree back into the new installation. Your `server.xml` file, applications, and shared libraries are now running on the new runtime.
+. *Rollback on failure* — if any step in the process fails, the role restores the backup automatically.
+. *Restart* — starts the Open Liberty service on the new version.
+
+For air-gapped environments, override the download URL to point to an internal mirror:
+
+[source,yaml]
+----
+vars:
+  openliberty_new_version: "24.0.0.12"
+  openliberty_download_url: "https://nexus.internal/liberty/openliberty-webProfile10-24.0.0.12.zip"
+  openliberty_download_checksum: "sha256:deadbeef..."
+----
+
+== Reconfiguring ports without touching the server.xml file
+
+Need to enable Open Liberty to listen on a different port? The `port_config` role uses Open Liberty's `configDropins/overrides` mechanism by writing the new `httpEndpoint` settings to `configDropins/overrides/port_config.xml`, which takes precedence over the base configuration. It also updates the `httpPort` value in the `server.xml` file, so the two files never disagree after a restart. You never need to edit XML by hand:
+
+[source,yaml]
+----
+---
+- name: Reconfigure Open Liberty to use port 8080
+  hosts: liberty_servers
+  become: true
+  vars:
+    openliberty_http_port: 8080
+    openliberty_https_port: 8443
+    openliberty_https_enabled: true
+    openliberty_firewall_port_manage: true
+    openliberty_firewall_zone: internal
+  collections:
+    - middleware_automation.open_liberty
+  roles:
+    - role: port_config
+----
+
+When `openliberty_firewall_port_manage` is `true`, the role opens the new ports in firewalld (RHEL) or ufw (Ubuntu), depending on the detected operating system. It doesn't close the old ports' firewall rules, so you will need to remove those yourself if they are no longer needed. The role then restarts Open Liberty so the new listeners take effect.
+
+With `openliberty_https_enabled: true`, Open Liberty serves HTTPS on the new port using the self-signed certificate that the server generates automatically. While this is fine for testing, the collection doesn't configure keystores or certificates. Set up your own using Open Liberty's SSL configuration before using HTTPS in production.
+
+You can also tune HTTP keep-alive settings for performance:
+
+[source,yaml]
+----
+vars:
+  openliberty_http_max_keep_alive_requests: 200
+  openliberty_http_persist_timeout: 60
+----
+
+Execute the playbook to apply the updated listener port along with any keep-alive parameters added to your variables. In the demo repository, the port is read from `group_vars/all.yml`, so set `openliberty_http_port: 8080` there first and then run:
+
+[source,sh]
+----
+$ ansible-playbook -i inventory port_config.yml
+----
+
+The role applies the updated configuration, manages firewall rules if enabled, and restarts the Open Liberty service. Once complete, verify the port change: the new port responds with HTTP 200, whereas the previous listener refuses connections.
+
+----
+$ curl -s -o /dev/null -w "%{http_code}" http://liberty1.example.com:8080
+200
+----
+
+Verify that the original port, 9080, is no longer listening and refuses connections:
+
+----
+$ curl -s -o /dev/null -w "%{http_code}" http://liberty1.example.com:9080
+curl: (7) Failed to connect to liberty1.example.com port 9080: Connection refused
+----
+
+The old port is closed while the new port is listening.
+
+TIP: Centralize `openliberty_http_port` within a common location, such as `group_vars/all.yml`, before you run `port_config`. If a subsequent install play reverts to `openliberty_http_port: 9080`, the instance stays bound to the updated listener because the `configDropins` overrides take precedence. The validation role then times out waiting on port 9080. The demo repository prevents this conflict because both link:https://github.com/ansible-middleware/open-liberty-demo/blob/main/port_config.yml[port_config.yml] and `playbook.yml` read the port from link:https://github.com/ansible-middleware/open-liberty-demo/blob/main/group_vars/all.yml[group_vars/all.yml].
+
+== A complete end-to-end example
+
+Let's put it all together in a realistic production scenario. This playbook installs Open Liberty with the Web Profile edition, specifies a PostgreSQL data source and custom JVM tuning, deploys a WAR application, and validates everything. Adding `mpHealth-4.0` to the Web Profile features gives the validation role a `/health` endpoint to check:
+
+[source,yaml]
+----
+---
+- name: "Full Open Liberty deployment with application"
+  hosts: liberty_servers
+  become: true
+  vars:
+    openliberty_version: "24.0.0.9"
+    openliberty_edition: webProfile
+    openliberty_server_name: prodServer
+    openliberty_install_java: true
+    openliberty_http_port: 8080
+    openliberty_https_enabled: false
+    openliberty_extra_features:
+      - jdbc-4.3
+      - jndi-1.0
+      - mpHealth-4.0
+    openliberty_jvm_options:
+      - "-Xms512m"
+      - "-Xmx2048m"
+      - "-XX:+UseG1GC"
+    openliberty_datasources:
+      - id: appDB
+        jdbcDriverRef: PostgreSQL
+        url: "jdbc:postgresql://db.internal:5432/myapp"
+        user: appuser
+        password: "{{ vault_db_password }}"
+    openliberty_configure_logging: true
+    openliberty_log_level: "AUDIT"
+    openliberty_log_max_file_size: 50
+    openliberty_log_max_files: 10
+    openliberty_applications:
+      - name: myapp
+        src: /builds/myapp-2.1.war
+        context_root: /myapp
+        state: present
+  collections:
+    - middleware_automation.open_liberty
+  roles:
+    - role: install
+    - role: server_config
+    - role: systemd
+    - role: app_deploy
+    - role: validation
+----
+
+Run this once against a bare server, and you go from nothing to a fully configured, running Open Liberty instance with your application deployed and validated. Run it a second time and you will see that no changes occurred. Point the playbook at ten servers, and the result is ten identical deployments. The link:https://github.com/ansible-middleware/open-liberty-demo/blob/main/playbook.yml[playbook.yml] that can be found in the demo repository is a working version of this end-to-end example, bundled with a sample application you can deploy as-is.
+
+What would have been an hour of manual work — downloading archives, editing XML, creating users, writing systemd units, copying WAR files, checking ports — becomes a single command with guardrails:
+
+[source,sh]
+----
+$ ansible-playbook -i inventory playbook.yml
+----
+
+== Clean uninstall
+
+When you need to decommission a server — tearing down a staging environment, or replacing a node — the `uninstall` role cleanly removes everything:
+
+[source,yaml]
+----
+---
+- name: Decommission Open Liberty
+  hosts: liberty_servers
+  become: true
+  vars:
+    openliberty_remove_user: true
+    openliberty_remove_group: true
+  collections:
+    - middleware_automation.open_liberty
+  roles:
+    - role: uninstall
+----
+
+The role stops and disables the systemd service, removes the unit file, deletes the entire installation directory, and optionally removes the `liberty` system user and group. It's intentionally self-contained so it can clean up even a partially completed installation where other roles may have failed midway through execution. The demo repository wires this into the link:https://github.com/ansible-middleware/open-liberty-demo/blob/main/uninstall.yml[uninstall.yml] playbook.
+
+== Production readiness
+
+For a multi-server production fleet, add your hosts to the inventory and run the same playbook. The collection ensures every server is configured identically:
+
+[source,ini]
+----
+[production]
+liberty01.example.com
+liberty02.example.com
+liberty03.example.com
+----
+
+For rolling upgrades across the fleet, use `serial: 1` in your playbook to upgrade one host at a time:
+
+[source,yaml]
+----
+serial: 1
+----
+
+For environment-specific configuration, use Ansible's `group_vars` directory:
+
+----
+group_vars/
+  dev.yml          # openliberty_log_level: "INFO", smaller heap
+  staging.yml      # openliberty_log_level: "AUDIT", medium heap
+  production.yml   # openliberty_log_level: "AUDIT", large heap, HTTPS enabled
+----
+
+The same roles, the same playbook structure, with variables tuned per environment. This is the power of declaring your desired state and letting Ansible realize it.
+
+== Summary
+
+The `middleware_automation.open_liberty` collection represents modern infrastructure automation for link:https://openliberty.io/[Open Liberty]. Instead of manually downloading archives, editing XML files, creating systemd units, and deploying WAR files across servers, you declare your desired state in a playbook and let Ansible handle the execution.
+
+With your inventory established, operations that typically demand hours of manual effort across target machines execute smoothly through a unified, reproducible playbook. This approach scales from a single development instance to hundreds of production servers with complex topologies.
+
+The future of enterprise Java deployment isn't SSH and manual configuration. It's infrastructure as code — leveraging collections like `middleware_automation.open_liberty` for automation that is repeatable, idempotent, and version-controlled.
+
+== Next steps
+
+The collection is open source, available under the link:https://github.com/ansible-middleware/open-liberty/blob/main/LICENSE[GPL-2.0 license], and welcomes all contributions:
+
+* *Collection repository*: link:https://github.com/ansible-middleware/open-liberty[github.com/ansible-middleware/open-liberty]
+* *Demo repository*: link:https://github.com/ansible-middleware/open-liberty-demo[github.com/ansible-middleware/open-liberty-demo]
+* *Ansible Galaxy*: link:https://galaxy.ansible.com/middleware_automation/open_liberty[middleware_automation.open_liberty]
+* *Open Liberty*: link:https://openliberty.io[openliberty.io]
+* *Ansible Middleware*: link:https://github.com/ansible-middleware[github.com/ansible-middleware]
+
+Try the collection today. Start with the basic install playbook, deploy your application, and extend from there. Whether you're running Jakarta EE Web Profile, full Jakarta EE Platform, or MicroProfile microservices, the collection has you covered.
+
+If you have questions or want to learn more about the collection and our team, feel free to reach out to us by link:mailto:ansible-middleware-core@redhat.com[email] or open a link:http://github.com/ansible-middleware/open-liberty/issues[GitHub issue] in the repository.
