@@ -1,0 +1,170 @@
+---
+layout: post
+title: "Netty transport in Liberty: what behaves differently from the legacy Channel Framework"
+# Do NOT change the categories section
+categories: blog
+author_picture: https://avatars3.githubusercontent.com/nidhin-cp
+author_github: https://github.com/nidhin-cp
+seo-title: Netty transport in Liberty - behavior differences from the legacy Channel Framework - OpenLiberty.io
+seo-description: Liberty now uses Netty as its default transport. Most applications need no changes, but a few behaviors differ from the legacy Channel Framework, including HTTP request parsing, asynchronous write errors, and ALPN support.
+blog_description: "Liberty now uses Netty as its default transport. Most applications need no changes, but a few behaviors differ from the legacy Channel Framework, including HTTP request parsing, asynchronous write errors, and ALPN support."
+open-graph-image: https://openliberty.io/img/twitter_card.jpg
+open-graph-image-alt: Open Liberty Logo
+additional_authors: 
+- name: SECOND_AUTHOR_NAME
+  github: https://github.com/SECOND_GITHUB_USERNAME
+  image: https://avatars0.githubusercontent.com/SECOND_GITHUB_USERNAME
+---
+= Netty transport in Liberty: what behaves differently from the legacy Channel Framework
+Nidhin C P <https://github.com/nidhin-cp>
+:imagesdir: /
+:url-prefix:
+:url-about: /
+//Blank line here is necessary before starting the body of the post.
+
+Liberty now uses https://netty.io/[Netty], an open source asynchronous, event-driven network framework, as its default transport. Netty replaces the legacy Channel Framework (`com.ibm.ws.channelfw`) for HTTP and HTTPS, WebSocket, SIP, JMS, and z/OS WebSphere Optimized Local Adapters (WOLA) endpoints. Your applications and `server.xml` configuration continue to work without changes in the vast majority of cases. However, because the transport underneath is different, a small number of behaviors differ. This post describes what changed, what you might notice, and what to do about it.
+
+// // // // // // // //
+// In the preceding section:
+// Do not insert any blank lines between any of the lines.
+//
+// "open-graph-image" is set to OL logo. Whenever possible update this to a more appropriate/specific image (for example if present an image that is being used in the post). 
+// However, it can be left empty which will set it to the default
+//
+// "open-graph-image-alt" is a description of what is in the image (not a caption). When changing "open-graph-image" to
+// a custom picture, you must provide a custom string for "open-graph-image-alt".
+//
+// Replace SECOND_AUTHOR_NAME with the name of the second author.
+// Replace SECOND_GITHUB_USERNAME with the GitHub user name of the second author.
+// Add further additional_authors entries for third, fourth, etc authors, or delete the second author block if not needed.
+//
+// Example post: 2020-02-12-faster-startup-Java-applications-criu.adoc
+// // // // // // // //
+
+== What changed
+
+The Channel Framework was a proprietary chain-and-channel architecture that handled byte propagation, thread scheduling, and connection management. Netty replaces the TCP, UDP, SSL, and HTTP channels with an event-loop-driven pipeline of handlers. Liberty keeps its existing `WsByteBuffer` API and bridges it to Netty's `ByteBuf` at the transport boundary, so components above the transport, such as the web container, are not affected.
+
+You can tell which transport is running from the logger name on the `CWWKO0219I` message that is written when an endpoint starts listening.
+
+With the legacy Channel Framework, the message comes from `com.ibm.ws.tcpchannel.internal.TCPPort`:
+
+[source]
+----
+[10/29/26, 11:30:47:108 GMT] 0000002d com.ibm.ws.tcpchannel.internal.TCPPort I CWWKO0219I: TCP Channel defaultHttpEndpoint has been started and is now listening for requests on host * (IPv6) port 29014.
+----
+
+With Netty, the message comes from `io.openliberty.netty.internal.tcp.TCPUtils`:
+
+[source]
+----
+[10/29/26, 15:56:33:819 PDT] 00000033 io.openliberty.netty.internal.tcp.TCPUtils I CWWKO0219I: TCP Channel defaultHttpEndpoint has been started and is now listening for requests on host * (IPv4) port 8010.
+----
+
+== Behavior differences
+
+=== Stricter HTTP/1.1 request parsing
+
+Netty enforces strict RFC 7230 formatting of the HTTP request line. A client that sent a malformed request line, for example one with unencoded characters in the URI, might have been tolerated by the Channel Framework. With Netty, Liberty rejects the request with an HTTP `400 Bad Request` response and logs the `CWWKT0014W` warning.
+
+If you see unexpected `400` responses after moving to Netty, check the client and fix the request, typically by URL-encoding the offending characters.
+
+=== Asynchronous write errors
+
+The Channel Framework wrote to the network synchronously, so a write to a broken connection threw an `IOException` immediately. Netty writes asynchronously through `writeAndFlush`, and the result is reported through a callback when the write completes. As a result, a broken connection, for example a client that disconnected before the response was sent, might be reported later and through a different path than before.
+
+Code that relies on catching a synchronous `IOException` at the exact point of a write should not assume that the failure surfaces there. Treat a closed peer connection as a normal condition and rely on the error callbacks and the container's normal error handling.
+
+=== `<channelfw>` configuration is ignored
+
+The `<channelfw>` configuration element applies only to the legacy Channel Framework. When Netty is the transport, the element is ignored. If you tuned the transport through `<channelfw>`, review that tuning, because it no longer has an effect.
+
+Similarly, the `chainQuiesceTimeout` attribute is replaced by the standard server quiesce timeout:
+
+[source,xml]
+----
+<server quiesceTimeout="30s" />
+----
+
+To tune the Netty event loop, use the `<networkFramework>` element:
+
+[source,xml]
+----
+<networkFramework eventLoopMinThreads="1" eventLoopMaxThreads="4" />
+----
+
+=== ALPN and HTTP/2 over TLS
+
+HTTP/2 over TLS needs Application-Layer Protocol Negotiation (ALPN). On a current JDK, both transports use the ALPN support that is built into the JDK, so there is no difference. This includes OpenJDK 8u252 or later, IBM Java 8 SR5 FP15 or later, and Java 11 and later.
+
+The difference appears only on very old Java 8 levels that do not have native ALPN:
+
+* With the Channel Framework, HTTP/2 over TLS worked if you added a third-party ALPN library to the boot class path, such as the Jetty `alpn-boot.jar` or the Grizzly `grizzly-npn-bootstrap.jar`.
+* With Netty, those third-party libraries are not used. On a JDK without native ALPN, HTTP/2 over TLS is not available, but HTTP/1.1 continues to work.
+
+If you rely on HTTP/2 over TLS, update to a JDK that includes native ALPN.
+
+=== Different classes and trace strings
+
+If you troubleshoot with trace, the Channel Framework trace specification does not capture Netty activity. To trace the Netty transport, include the Netty packages:
+
+[source]
+----
+*=info:com.ibm.ws.channel.*=all:io.openliberty.netty.*=all
+----
+
+For a more complete picture that includes the Netty library itself and the protocol channels, use:
+
+[source]
+----
+*=info:io.openliberty.netty.*=all:io.netty.*=all:com.ibm.ws.tcpchannel.*=all:com.ibm.ws.http.channel.*=all:com.ibm.ws.channel.ssl.*=all
+----
+
+In `trace.log`, search for the Netty channel ID, which has the form `[id: 0x...]`, to follow the whole lifecycle of a single connection. Netty worker threads are named `nioEventLoopGroup-*`.
+
+== Summary of differences
+
+[cols="1,2,2",options="header"]
+|===
+| Area | Channel Framework | Netty
+
+| HTTP/1.1 request line
+| Lenient parsing of some malformed requests
+| Strict RFC 7230 parsing. Malformed requests get `400 Bad Request` and a `CWWKT0014W` warning.
+
+| Writes
+| Synchronous. Failures throw an `IOException` immediately.
+| Asynchronous. Failures are reported through a completion callback.
+
+| Transport configuration
+| `<channelfw>`
+| `<channelfw>` is ignored. Use `<networkFramework>` for event loop tuning.
+
+| Quiesce timeout
+| `chainQuiesceTimeout`
+| `<server quiesceTimeout="...">`
+
+| ALPN on very old Java 8 levels
+| Third-party Jetty or Grizzly boot class path libraries
+| Not supported. Native JDK ALPN is required for HTTP/2 over TLS.
+
+| Troubleshooting
+| `com.ibm.ws.tcpchannel.*` and `com.ibm.ws.channel.*` trace
+| `io.openliberty.netty.*` and `io.netty.*` trace
+|===
+
+== Where to find more information
+
+* link:https://github.com/OpenLiberty/open-liberty/issues/15473[Replace the Channel Framework with Netty: Open Liberty epic #15473]
+* link:https://netty.io/[Netty project]
+
+// // // // // // // //
+// LINKS
+//
+// OpenLiberty.io site links:
+// link:/guides/microprofile-rest-client.html[Consuming RESTful Java microservices]
+// 
+// Off-site links:
+// link:https://openapi-generator.tech/docs/installation#jar[Download Instructions]
+//
+// // // // // // // //
