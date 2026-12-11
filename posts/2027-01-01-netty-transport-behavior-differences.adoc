@@ -6,8 +6,8 @@ categories: blog
 author_picture: https://avatars3.githubusercontent.com/nidhin-cp
 author_github: https://github.com/nidhin-cp
 seo-title: Netty transport in Liberty - behavior differences from the legacy Channel Framework - OpenLiberty.io
-seo-description: Liberty now uses Netty as its default transport. Most applications need no changes, but a few behaviors differ from the legacy Channel Framework, including HTTP request parsing, asynchronous write errors, and ALPN support.
-blog_description: "Liberty now uses Netty as its default transport. Most applications need no changes, but a few behaviors differ from the legacy Channel Framework, including HTTP request parsing, asynchronous write errors, and ALPN support."
+seo-description: Liberty now uses Netty as its default transport. Most applications need no changes, but a few behaviors differ from the legacy Channel Framework, including HTTP request parsing, HTTP/2 error handling, asynchronous write errors, and ALPN support.
+blog_description: "Liberty now uses Netty as its default transport. Most applications need no changes, but a few behaviors differ from the legacy Channel Framework, including HTTP request parsing, HTTP/2 error handling, asynchronous write errors, and ALPN support."
 open-graph-image: https://openliberty.io/img/twitter_card.jpg
 open-graph-image-alt: Open Liberty Logo
 additional_authors: 
@@ -63,11 +63,33 @@ With Netty, the message comes from `io.openliberty.netty.internal.tcp.TCPUtils`:
 
 == Behavior differences
 
-=== Stricter HTTP/1.1 request parsing
+=== Stricter HTTP/1.1 request line parsing
 
-Netty enforces strict RFC 7230 formatting of the HTTP request line. A client that sent a malformed request line, for example one with unencoded characters in the URI, might have been tolerated by the Channel Framework. With Netty, Liberty rejects the request with an HTTP `400 Bad Request` response and logs the `CWWKT0014W` warning.
+The HTTP specification defines the request line as `Method SP Request-URI SP HTTP-Version CRLF`, with a single space between each part.
 
-If you see unexpected `400` responses after moving to Netty, check the client and fix the request, typically by URL-encoding the offending characters.
+* Channel Framework: It tolerated extra spaces between the parts and after the HTTP version, and trimmed them.
+* Netty: It accepts only the exact format. A request line with extra spaces gets a `400 Bad Request` response.
+
+If you see unexpected `400` responses after moving to Netty, check that the client sends a well-formed request line.
+
+=== HTTP/2 error handling
+
+When a client sends an invalid HTTP/2 frame, Netty and the Channel Framework can respond differently. For more details, see the https://github.com/OpenLiberty/open-liberty/issues/32390#issuecomment-3946819783[discussion on Open Liberty issue 32390].
+
+* Frame type: For some errors, the Channel Framework sent a `GOAWAY` frame, which closes the connection. Netty sends an `RST_STREAM` frame, which resets only that stream and keeps the connection open. In a few cases it is the other way round.
+* Debug text: The debug data in `GOAWAY` and `RST_STREAM` frames is different. These messages are not translated, so don't parse them.
+* Other details: The last stream ID in `GOAWAY` frames and the priority and weight in headers can also differ.
+
+Examples where Netty responds with a stream reset where the Channel Framework closed the connection:
+
+* A header name in uppercase.
+* A `TE` header with a value other than `trailers`.
+* Connection-specific header fields.
+* Pseudo-headers that appear after regular headers.
+
+Netty also guards against rapid-reset attacks. It closes the connection if a client sends too many resets in a short time.
+
+Who is affected: Only a client that sends invalid frames on purpose and expects a particular error response. This mostly means custom HTTP/2 clients that read frames one at a time. Browsers and standard HTTP/2 libraries are not affected.
 
 === Asynchronous write errors
 
@@ -95,12 +117,10 @@ To tune the Netty event loop, use the `<networkFramework>` element:
 
 === ALPN and HTTP/2 over TLS
 
-HTTP/2 over TLS needs Application-Layer Protocol Negotiation (ALPN). On a current JDK, both transports use the ALPN support that is built into the JDK, so there is no difference. This includes OpenJDK 8u252 or later, IBM Java 8 SR5 FP15 or later, and Java 11 and later.
+HTTP/2 over TLS needs Application-Layer Protocol Negotiation (ALPN). On a current JDK, including Java 8 builds from about 2020 onward, there is no difference. Both transports use the ALPN support that is built into the JDK. The difference shows only on a very old Java 8 level that has no native ALPN:
 
-The difference appears only on very old Java 8 levels that do not have native ALPN:
-
-* With the Channel Framework, HTTP/2 over TLS worked if you added a third-party ALPN library to the boot class path, such as the Jetty `alpn-boot.jar` or the Grizzly `grizzly-npn-bootstrap.jar`.
-* With Netty, those third-party libraries are not used. On a JDK without native ALPN, HTTP/2 over TLS is not available, but HTTP/1.1 continues to work.
+* Channel Framework: HTTP/2 over TLS worked if you had added a third-party ALPN library to the boot class path, such as Grizzly (`grizzly-npn-bootstrap.jar`) or Jetty (`alpn-boot.jar`).
+* Netty: Those third-party libraries are not used, so HTTP/2 over TLS is not available. HTTP/1.1 still works.
 
 If you rely on HTTP/2 over TLS, update to a JDK that includes native ALPN.
 
@@ -129,8 +149,12 @@ In `trace.log`, search for the Netty channel ID, which has the form `[id: 0x...]
 | Area | Channel Framework | Netty
 
 | HTTP/1.1 request line
-| Lenient parsing of some malformed requests
-| Strict RFC 7230 parsing. Malformed requests get `400 Bad Request` and a `CWWKT0014W` warning.
+| Tolerates and trims extra spaces between the parts and after the HTTP version
+| Accepts only the exact format. A request line with extra spaces gets `400 Bad Request`.
+
+| HTTP/2 invalid frames
+| For some errors, sends `GOAWAY` and closes the connection
+| For many errors, sends `RST_STREAM` and keeps the connection open. Closes the connection if a client sends too many resets in a short time.
 
 | Writes
 | Synchronous. Failures throw an `IOException` immediately.
@@ -152,11 +176,6 @@ In `trace.log`, search for the Netty channel ID, which has the form `[id: 0x...]
 | `com.ibm.ws.tcpchannel.*` and `com.ibm.ws.channel.*` trace
 | `io.openliberty.netty.*` and `io.netty.*` trace
 |===
-
-== Where to find more information
-
-* link:https://github.com/OpenLiberty/open-liberty/issues/15473[Replace the Channel Framework with Netty: Open Liberty epic #15473]
-* link:https://netty.io/[Netty project]
 
 // // // // // // // //
 // LINKS
